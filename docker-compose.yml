@@ -7,10 +7,12 @@ services:
       dockerfile: Dockerfile
     ports:
       - "8765:8765"
+    env_file:
+      - .env
     volumes:
       - ./uploads:/app/uploads
-      - ./src:/app/src  # For development
-      - ./run.py:/app/run.py  # Mount run.py for development
+      - ./src:/app/src
+      - ./run.py:/app/run.py
     environment:
       - PYTHONUNBUFFERED=1
       - PYTHONPATH=/app
@@ -19,4 +21,4 @@ services:
       test: ["CMD", "curl", "-f", "http://localhost:8765/health"]
       interval: 30s
       timeout: 10s
-      retries: 3 
+      retries: 3

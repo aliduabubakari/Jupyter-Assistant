@@ -3,7 +3,7 @@ import './ChangesSummary.css';
 
 interface ChangesSummaryProps {
   changes: Array<{
-    type: 'update';
+    type: 'update' | 'insert' | 'delete' | 'move';
     status: 'pending' | 'accepted' | 'rejected';
   }>;
   onAcceptAll: () => void;
@@ -16,7 +16,10 @@ const ChangesSummary: React.FC<ChangesSummaryProps> = ({
   onRejectAll
 }) => {
   const pendingChanges = changes.filter(c => c.status === 'pending');
-  const updateCount = pendingChanges.length;
+  const updateCount = pendingChanges.filter(c => c.type === 'update').length;
+  const insertCount = pendingChanges.filter(c => c.type === 'insert').length;
+  const deleteCount = pendingChanges.filter(c => c.type === 'delete').length;
+  const moveCount = pendingChanges.filter(c => c.type === 'move').length;
 
   if (pendingChanges.length === 0) {
     return null;
@@ -29,6 +32,21 @@ const ChangesSummary: React.FC<ChangesSummaryProps> = ({
           <span className="stat-icon update">↻</span>
           <span className="stat-count">{updateCount}</span>
           <span className="stat-label">Modified</span>
+        </div>
+        <div className="stat-item">
+          <span className="stat-icon update">＋</span>
+          <span className="stat-count">{insertCount}</span>
+          <span className="stat-label">Inserted</span>
+        </div>
+        <div className="stat-item">
+          <span className="stat-icon update">−</span>
+          <span className="stat-count">{deleteCount}</span>
+          <span className="stat-label">Deleted</span>
+        </div>
+        <div className="stat-item">
+          <span className="stat-icon update">⇅</span>
+          <span className="stat-count">{moveCount}</span>
+          <span className="stat-label">Moved</span>
         </div>
       </div>
       

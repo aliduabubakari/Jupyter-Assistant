@@ -26,12 +26,22 @@ WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     curl \
+    libgeos-dev \
+    libproj-dev \
+    proj-bin \
+    proj-data \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy requirements and install Python dependencies
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-RUN python -m nltk.downloader all
+
+# Install Playwright browser binaries + all OS-level dependencies
+# (adds ~300–500 MB to the image; remove if screenshot/scraping tools are not needed)
+RUN python -m playwright install --with-deps chromium
+
+RUN python -m nltk.downloader punkt punkt_tab stopwords
+
 # Copy backend source code
 COPY src/ /app/src/
 
@@ -52,4 +62,4 @@ RUN mkdir -p /app/uploads
 EXPOSE 8765
 
 # Start the application using run.py
-CMD ["python", "run.py"] 
+CMD ["python", "run.py"]

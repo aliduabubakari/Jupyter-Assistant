@@ -1,11 +1,10 @@
-import React, { useState, useCallback, useEffect, useRef } from 'react';
+import React, { useState, useCallback, useEffect } from 'react';
 import Split from 'react-split';
 import NotebookPanel from './components/NotebookPanel';
 import ChatPanel from './components/ChatPanel';
-import { ICell, INotebook } from './types/notebook';
+import { ICell } from './types/notebook';
 import { websocketService } from './services/websocket';
 import './App.css';
-import { v4 as uuidv4 } from 'uuid';
 
 interface Message {
   type: string;
@@ -17,7 +16,6 @@ interface Message {
 
 function App() {
   const [selectedCells, setSelectedCells] = useState<ICell[]>([]);
-  const [notebook, setNotebook] = useState<INotebook>({ cells: [] });
   const [messages, setMessages] = useState<Message[]>([]);
   const [pendingMessage, setPendingMessage] = useState<{
     message: string;
@@ -30,9 +28,11 @@ function App() {
     websocketService.connect();
     
     // Add message handler for system messages
-    const handleSystemMessage = (message: any) => {
-      if (message.type === 'message' && message.agent) {
-        setMessages(prev => [...prev, message]);
+    const handleSystemMessage = (message: unknown) => {
+      if (!message || typeof message !== 'object') return;
+      const parsed = message as Partial<Message>;
+      if (parsed.type === 'message' && parsed.agent && parsed.content && parsed.timestamp) {
+        setMessages(prev => [...prev, parsed as Message]);
       }
     };
     
@@ -73,7 +73,8 @@ function App() {
     const selectedContent = selectedCells
       .map(cell => {
         const cellContent = cell.source.join('\n');
-        return `<cell_${cell.index}_${cell.cell_type}>\n${cellContent}\n</cell_${cell.index}_${cell.cell_type}>`;
+        const cellIndex = cell.index ?? -1;
+        return `<cell id="${cell.id}" index="${cellIndex}" type="${cell.cell_type}">\n${cellContent}\n</cell>`;
       })
       .join('\n\n');
     

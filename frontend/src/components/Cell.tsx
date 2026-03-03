@@ -1,9 +1,7 @@
-import React, { useState, useRef, useEffect } from 'react';
-import ReactMarkdown from 'react-markdown';
+import React from 'react';
 import { Light as SyntaxHighlighter } from 'react-syntax-highlighter';
 import python from 'react-syntax-highlighter/dist/esm/languages/hljs/python';
-import { githubGist } from 'react-syntax-highlighter/dist/esm/styles/hljs';
-import { ICell, IOutput } from '../types/notebook';
+import { ICell } from '../types/notebook';
 import './MarkdownCell.css';
 import './CodeCell.css';
 import CodeCell from './CodeCell';

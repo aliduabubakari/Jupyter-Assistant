@@ -1,13 +1,12 @@
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
 import asyncio
 import uvicorn
 
 from pathlib import Path
 from src.agents.search_notebook import NotebookSearchEngine
-from src.agents.state import set_manager, get_manager
+from src.agents.state import set_manager
 from src.agents.agent import Agent
 from src.agents.web_server import ConnectionManager
 from src.agents.utils import broadcast_message
@@ -41,8 +40,10 @@ agent = Agent()
 # User input queue
 user_input_queue = asyncio.Queue()
 
-async def get_user_input() -> str:
+
+async def get_user_input():
     return await user_input_queue.get()
+
 
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
@@ -52,9 +53,12 @@ async def websocket_endpoint(websocket: WebSocket):
         while True:
             data = await websocket.receive_json()
             if data.get("type") in ["notebook_opened", "notebook_updated"]:
-                logger.info(f"Received message: {data.get('type')}  First 50 characters: {data.get('content')[:50]}")
+                logger.info(
+                    f"Received message: {data.get('type')}  First 50 characters: {data.get('content')[:50]}"
+                )
             else:
                 logger.info(f"Received message: {data.get('type')}")
+
             if data.get("type") == "notebook_opened":
                 await manager.handle_notebook_opened(websocket, data)
             elif data.get("type") == "notebook_updated":
@@ -62,14 +66,15 @@ async def websocket_endpoint(websocket: WebSocket):
             elif data.get("type") == "user_input":
                 selected_cells = data.get("selected_cells", "") or ""
                 user_message = data.get("message", "") or ""
-                
-                logger.info(f"Processing user input - Message: {user_message}, Selected cells: {selected_cells}")
-                await user_input_queue.put({
-                    "message": user_message.strip(),
-                    "selected_cells": selected_cells.strip()
-                })
+
+                logger.info(
+                    f"Processing user input - Message: {user_message}, Selected cells: {selected_cells}"
+                )
+                await user_input_queue.put(
+                    {"message": user_message.strip(), "selected_cells": selected_cells.strip()}
+                )
                 continue
-            
+
             await manager.broadcast(data)
     except WebSocketDisconnect:
         logger.info("WebSocket disconnected")
@@ -78,33 +83,48 @@ async def websocket_endpoint(websocket: WebSocket):
     finally:
         await manager.disconnect(websocket)
 
+
 @app.get("/health")
 async def health_check():
     """Health check endpoint to verify server is running"""
     return {"status": "healthy"}
 
-# Mount static files from frontend/build
+
+# ---- Frontend mounting (make it optional to prevent crash/restart) ----
 frontend_path = Path(__file__).parent.parent.parent / "frontend" / "build"
-if not frontend_path.exists():
-    logger.error(f"Frontend build directory not found at {frontend_path}")
-    raise FileNotFoundError(f"Frontend build directory not found at {frontend_path}")
-logger.info(f"Mounting frontend from {frontend_path}")
-app.mount("/", StaticFiles(directory=str(frontend_path), html=True), name="static")
+if frontend_path.exists():
+    logger.info(f"Mounting frontend from {frontend_path}")
+    app.mount("/", StaticFiles(directory=str(frontend_path), html=True), name="static")
+else:
+    logger.warning(
+        f"Frontend build directory not found at {frontend_path}. Running in API-only mode."
+    )
+
+    @app.get("/")
+    async def root():
+        return {
+            "status": "ok",
+            "mode": "api-only",
+            "message": "Frontend build not found. Build frontend or run via Docker image that includes frontend/build.",
+        }
+
 
 async def main():
     port = 8765
     max_retries = 5
-    
+
     print("\nStarting unified server...")
     logger.info("Initializing server components...")
-    
+
     for attempt in range(max_retries):
         try:
-            logger.info(f"Attempting to start server on port {port} (attempt {attempt + 1}/{max_retries})")
+            logger.info(
+                f"Attempting to start server on port {port} (attempt {attempt + 1}/{max_retries})"
+            )
             config = uvicorn.Config(
-                app, 
+                app,
                 host="0.0.0.0",  # Safe in local Docker development
-                port=port, 
+                port=port,
                 log_level="info",
                 log_config={
                     "version": 1,
@@ -118,39 +138,37 @@ async def main():
                         "default": {
                             "formatter": "default",
                             "class": "logging.StreamHandler",
-                            "stream": "ext://sys.stderr"
+                            "stream": "ext://sys.stderr",
                         }
                     },
                     "loggers": {
                         "uvicorn": {"handlers": ["default"], "level": "INFO"},
                         "uvicorn.error": {"level": "INFO"},
                         "uvicorn.access": {"handlers": ["default"], "level": "INFO"},
-                    }
-                }
+                    },
+                },
             )
             server = uvicorn.Server(config)
-            
+
             print(f"\nStarting server on http://localhost:{port}")
             print(f"WebSocket endpoint available at ws://localhost:{port}/ws")
             logger.info("Server configuration complete, starting server...")
-            
+
             server_task = asyncio.create_task(server.serve())
             await asyncio.sleep(2)
-            
+
             if not server_task.done():
                 logger.info("Server started successfully")
                 print("\nServer started successfully")
                 print("Server is ready and waiting for connections...")
-                #await broadcast_message("System", "Ready to process queries.")
-                
+
                 try:
                     while True:
                         try:
                             user_input = await get_user_input()
                             logger.info(f"Processing input: {user_input}")
                             await broadcast_message("System", "Processing your request...\n")
-                            result = await agent.process_query(user_input)
-                            #await broadcast_message("System", "Query processing complete")
+                            await agent.process_query(user_input)
                         except Exception as e:
                             logger.error(f"Error during conversation: {e}")
                             print(f"Error during conversation: {e}")
@@ -160,12 +178,11 @@ async def main():
                     if server:
                         logger.info("Shutting down server...")
                         await server.shutdown()
-                
                 break
             else:
                 logger.error("Server failed to start properly")
                 raise Exception("Server failed to start properly")
-            
+
         except Exception as e:
             if "address already in use" in str(e).lower():
                 logger.warning(f"Port {port} is in use, trying next port...")
@@ -180,6 +197,7 @@ async def main():
                 print(f"Unexpected error: {e}")
                 raise
 
+
 if __name__ == "__main__":
     try:
         asyncio.run(main())
@@ -188,4 +206,4 @@ if __name__ == "__main__":
     except SystemExit:
         print("\nServer shutdown requested...")
     except Exception as e:
-        print(f"Unexpected error: {e}") 
+        print(f"Unexpected error: {e}")

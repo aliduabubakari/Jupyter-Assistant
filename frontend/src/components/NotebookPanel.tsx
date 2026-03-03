@@ -1,7 +1,7 @@
-import React, { useState, useRef, useEffect, forwardRef, useImperativeHandle, useCallback, useMemo } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import { v4 as uuidv4 } from 'uuid';
 import Cell from './Cell';
-import { ICell, INotebook, IOutput } from '../types/notebook';
+import { ICell, INotebook } from '../types/notebook';
 import { websocketService } from '../services/websocket';
 import './NotebookPanel.css';
 import DiffCell from './DiffCell';
@@ -12,13 +12,184 @@ interface NotebookPanelProps {
   setselectcells: React.Dispatch<React.SetStateAction<ICell[]>>;
 }
 
-const NotebookPanel: React.FC<NotebookPanelProps> = ({selectcells, setselectcells }) => {
-  const [cells, setCells] = useState<ICell[]>([]);
-  const [currentFile, setCurrentFile] = useState<FileSystemFileHandle | null>(null);
-  const [isDirty, setIsDirty] = useState(false);
-  const [proposedChanges, setProposedChanges] = useState<any[]>([]);
-  const [metadata, setMetadata] = useState(null);
+interface NotebookDoc {
+  cells: unknown[];
+  metadata?: Record<string, unknown> | null;
+}
 
+type ProposedChangeType = 'update' | 'insert' | 'delete' | 'move';
+
+interface ProposedChangeBase {
+  id: string;
+  status: 'pending' | 'accepted' | 'rejected';
+  type: ProposedChangeType;
+  index?: number;
+}
+
+interface UpdateChange extends ProposedChangeBase {
+  type: 'update';
+  cell_id: string;
+  new_content: string[] | string;
+  old_content?: string[] | string;
+  cell_type?: 'code' | 'markdown';
+}
+
+interface InsertChange extends ProposedChangeBase {
+  type: 'insert';
+  cell_id: string;
+  anchor_cell_id: string;
+  position: 'before' | 'after';
+  new_content?: string[] | string;
+  cell_type?: 'code' | 'markdown';
+  new_cell?: Partial<ICell>;
+}
+
+interface DeleteChange extends ProposedChangeBase {
+  type: 'delete';
+  cell_id: string;
+  old_cell?: ICell;
+  old_content?: string[] | string;
+  cell_type?: 'code' | 'markdown';
+}
+
+interface MoveChange extends ProposedChangeBase {
+  type: 'move';
+  cell_id: string;
+  anchor_cell_id: string;
+  position: 'before' | 'after';
+}
+
+type ProposedChange = UpdateChange | InsertChange | DeleteChange | MoveChange;
+
+const NotebookPanel: React.FC<NotebookPanelProps> = ({ selectcells, setselectcells }) => {
+  const [cells, setCells] = useState<ICell[]>([]);
+  const [currentFileName, setCurrentFileName] = useState<string | null>(null);
+  const [isDirty, setIsDirty] = useState(false);
+  const [proposedChanges, setProposedChanges] = useState<ProposedChange[]>([]);
+  const [metadata, setMetadata] = useState<Record<string, unknown> | null>(null);
+
+  // Hidden file input ref — works on HTTP, all browsers
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  // ----------------------------
+  // Cross-browser file reading
+  // ----------------------------
+  const readFileAsText = async (file: File): Promise<string> => {
+    // Modern browsers
+    const withText = file as File & { text?: () => Promise<string> };
+    if (typeof withText.text === 'function') {
+      return await withText.text();
+    }
+
+    // Fallback for older Safari / edge cases
+    return await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onerror = () => reject(reader.error);
+      reader.onload = () => resolve(String(reader.result ?? ''));
+      reader.readAsText(file);
+    });
+  };
+
+  const stripUtf8Bom = (text: string) => {
+    // Remove BOM if present
+    return text.replace(/^\uFEFF/, '');
+  };
+
+  const isIpynbFileName = (name: string) => {
+    // Case-insensitive extension check
+    return name.toLowerCase().endsWith('.ipynb');
+  };
+
+  const normalizeSource = (content: string[] | string | undefined): string[] => {
+    if (Array.isArray(content)) {
+      return content.map(line => String(line));
+    }
+    if (typeof content === 'string') {
+      return [content];
+    }
+    return [''];
+  };
+
+  const normalizeNotebookCell = (cell: unknown): ICell => {
+    const record = (cell && typeof cell === 'object' ? cell : {}) as Partial<ICell>;
+    return {
+      id: record.id || uuidv4(),
+      cell_type: record.cell_type === 'markdown' ? 'markdown' : 'code',
+      source: normalizeSource(record.source),
+      outputs: Array.isArray(record.outputs) ? record.outputs : [],
+      execution_count: record.execution_count ?? null,
+      metadata: record.metadata ?? {},
+    };
+  };
+
+  const applySingleChange = (inputCells: ICell[], change: ProposedChange): ICell[] => {
+    const updatedCells = [...inputCells];
+
+    if (change.type === 'update') {
+      const targetIndex = updatedCells.findIndex(cell => cell.id === change.cell_id);
+      if (targetIndex < 0) return updatedCells;
+      updatedCells[targetIndex] = {
+        ...updatedCells[targetIndex],
+        source: normalizeSource(change.new_content),
+        cell_type: change.cell_type || updatedCells[targetIndex].cell_type,
+      };
+      return updatedCells;
+    }
+
+    if (change.type === 'insert') {
+      const anchorIndex = updatedCells.findIndex(cell => cell.id === change.anchor_cell_id);
+      const insertIndex = anchorIndex < 0
+        ? updatedCells.length
+        : change.position === 'before'
+          ? anchorIndex
+          : anchorIndex + 1;
+
+      const newCell = change.new_cell
+        ? normalizeNotebookCell(change.new_cell)
+        : {
+            id: change.cell_id || uuidv4(),
+            cell_type: change.cell_type || 'code',
+            source: normalizeSource(change.new_content),
+            outputs: [],
+            execution_count: null,
+            metadata: {},
+          };
+
+      newCell.id = change.cell_id || newCell.id || uuidv4();
+      return [
+        ...updatedCells.slice(0, insertIndex),
+        newCell,
+        ...updatedCells.slice(insertIndex),
+      ];
+    }
+
+    if (change.type === 'delete') {
+      const targetIndex = updatedCells.findIndex(cell => cell.id === change.cell_id);
+      if (targetIndex < 0) return updatedCells;
+      updatedCells.splice(targetIndex, 1);
+      return updatedCells;
+    }
+
+    if (change.type === 'move') {
+      const fromIndex = updatedCells.findIndex(cell => cell.id === change.cell_id);
+      const anchorIndex = updatedCells.findIndex(cell => cell.id === change.anchor_cell_id);
+      if (fromIndex < 0 || anchorIndex < 0 || change.cell_id === change.anchor_cell_id) {
+        return updatedCells;
+      }
+
+      const [cellToMove] = updatedCells.splice(fromIndex, 1);
+      const nextAnchorIndex = updatedCells.findIndex(cell => cell.id === change.anchor_cell_id);
+      if (nextAnchorIndex < 0) {
+        updatedCells.push(cellToMove);
+        return updatedCells;
+      }
+      const nextIndex = change.position === 'before' ? nextAnchorIndex : nextAnchorIndex + 1;
+      updatedCells.splice(nextIndex, 0, cellToMove);
+      return updatedCells;
+    }
+
+    return updatedCells;
+  };
 
   // Handle keyboard shortcuts
   useEffect(() => {
@@ -43,58 +214,196 @@ const NotebookPanel: React.FC<NotebookPanelProps> = ({selectcells, setselectcell
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [proposedChanges]);
+  }, [proposedChanges, cells, isDirty, currentFileName, metadata]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Handle file change notifications and proposed changes from backend
   useEffect(() => {
-    const handleMessage = async (message: any) => {
-      if (message.type === 'file_change' && currentFile) {
+    const handleMessage = async (message: unknown) => {
+      if (!message || typeof message !== 'object') return;
+      const payload = message as { type?: string; content?: string; changes?: unknown[] };
+
+      if (payload.type === 'file_change') {
         try {
-          const notebook = JSON.parse(message.content);
+          const notebook = JSON.parse(payload.content || '') as NotebookDoc;
           if (notebook.cells) {
-            const notebookWithIds = notebook.cells.map((cell: any) => ({
-              id: cell.id || uuidv4(),
-              cell_type: cell.cell_type,
-              source: cell.source
-            }));
+            const notebookWithIds = notebook.cells.map(cell => normalizeNotebookCell(cell));
             setCells(notebookWithIds);
+            setProposedChanges([]);
             setIsDirty(false);
           }
         } catch (error) {
           console.error('Error processing file change:', error);
         }
-      } else if (message.type === 'propose_changes') {
-        // Transform the changes to include IDs and status
-        const changesWithIds = message.changes.map((change: any) => ({
+      } else if (payload.type === 'propose_changes') {
+        const rawChanges = Array.isArray(payload.changes) ? payload.changes : [];
+        const changesWithIds: ProposedChange[] = rawChanges.map((change) => ({
           ...change,
           id: uuidv4(),
-          status: 'pending' as 'pending' | 'accepted' | 'rejected'
-        }));
+          status: 'pending',
+        })) as ProposedChange[];
         setProposedChanges(prev => [...prev, ...changesWithIds]);
       }
     };
 
     websocketService.addMessageHandler(handleMessage);
     return () => websocketService.removeMessageHandler(handleMessage);
-  }, [currentFile]);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-    
+  // -------------------------------------------------
+  // Core notebook loader — shared by click and drag
+  // -------------------------------------------------
+  const loadNotebookFromFile = async (file: File) => {
+    try {
+      if (!isIpynbFileName(file.name)) {
+        alert('Please select a valid Jupyter notebook file (.ipynb)');
+        return;
+      }
+
+      const rawText = await readFileAsText(file);
+      const text = stripUtf8Bom(rawText);
+
+      let notebook: NotebookDoc;
+      try {
+        notebook = JSON.parse(text) as NotebookDoc;
+      } catch (parseErr) {
+        console.error('JSON.parse failed:', parseErr);
+        throw new Error('Failed to parse JSON. This file is not valid JSON.');
+      }
+
+      if (!notebook || typeof notebook !== 'object') {
+        throw new Error('Invalid notebook: content is not an object.');
+      }
+
+      if (!Array.isArray(notebook.cells)) {
+        throw new Error('Invalid notebook format: `cells` is missing or not an array.');
+      }
+
+      const notebookWithIds = notebook.cells.map((cell) => normalizeNotebookCell(cell));
+      const notebookToSync = {
+        ...notebook,
+        cells: notebookWithIds,
+      };
+
+      // Notify backend (send normalized notebook with stable IDs)
+      await websocketService.send({
+        type: 'notebook_opened',
+        path: file.name,
+        content: JSON.stringify(notebookToSync),
+        timestamp: new Date().toISOString(),
+      });
+
+      setCells(notebookWithIds);
+      setMetadata(notebook.metadata ?? null);
+      setCurrentFileName(file.name);
+      setIsDirty(false);
+      setProposedChanges([]);
+
+      console.log('Notebook loaded successfully:', file.name);
+    } catch (error: unknown) {
+      console.error('Error reading notebook file:', error);
+
+      // More informative error for debugging across browsers
+      const err = error as { message?: string };
+      const detail =
+        err?.message ? `\n\nDetails: ${err.message}` : '';
+
+      alert(
+        "Failed to open notebook.\n" +
+          "Make sure it's a valid .ipynb (JSON) file.\n" +
+          "If you're on Safari, try updating Safari or use Chrome.\n" +
+          detail
+      );
+    }
+  };
+
+  // -------------------------------------------------
+  // Open via button click → hidden <input type="file">
+  // -------------------------------------------------
+  const handleFileOpen = () => {
+    fileInputRef.current?.click();
+  };
+
+  const handleFileInputChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    await loadNotebookFromFile(file);
+    // Reset input so the same file can be re-opened if needed
+    event.target.value = '';
+  };
+
+  // -------------------------------------------------
+  // Save — downloads the file (browser download)
+  // -------------------------------------------------
+  const handleSave = async () => {
+    try {
+      const notebookToSave: INotebook = {
+        cells: cells.map(({ id, cell_type, source, outputs, metadata }) => ({
+          id,
+          cell_type,
+          source,
+          outputs,
+          metadata,
+        })),
+        // Fix: don't nest metadata inside { metadata }
+        metadata: metadata ?? {},
+        nbformat: 4,
+        nbformat_minor: 4,
+      };
+
+      const notebookContent = JSON.stringify(notebookToSave, null, 2);
+
+      // Trigger browser download
+      const blob = new Blob([notebookContent], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = currentFileName || 'notebook.ipynb';
+      a.click();
+      URL.revokeObjectURL(url);
+
+      // Notify backend
+      await websocketService.send({
+        type: 'notebook_updated',
+        path: currentFileName || 'notebook.ipynb',
+        content: JSON.stringify(notebookToSave),
+        timestamp: new Date().toISOString(),
+      });
+
+      setIsDirty(false);
+    } catch (error) {
+      console.error('Error saving notebook:', error);
+      alert('Failed to save notebook. Please try again.');
+    }
+  };
+
+  // -------------------------------------------------
+  // Drag and drop
+  // -------------------------------------------------
+  const handleDrop = async (event: React.DragEvent) => {
+    event.preventDefault();
+    event.stopPropagation();
+
+    const file = event.dataTransfer.files?.[0];
+    if (file) {
+      await loadNotebookFromFile(file);
+    }
+  };
+
+  const handleDragOver = (event: React.DragEvent) => {
+    event.preventDefault();
+    event.stopPropagation();
+  };
+
+  // -------------------------------------------------
+  // Cell operations (unchanged)
+  // -------------------------------------------------
   const handleCellChange = (id: string, source: string[]) => {
-    const updatedCells = cells.map(cell => 
-      cell.id === id ? { 
-        ...cell, 
-        source: source
-      } : cell
-    );
-    
-    setCells(updatedCells);
+    setCells(cells.map(cell => (cell.id === id ? { ...cell, source } : cell)));
     setIsDirty(true);
   };
 
   const handleCellTypeChange = (id: string, cell_type: 'code' | 'markdown') => {
-    setCells(cells.map(cell => 
-      cell.id === id ? { ...cell, cell_type } : cell
-    ));
+    setCells(cells.map(cell => (cell.id === id ? { ...cell, cell_type } : cell)));
     setIsDirty(true);
   };
 
@@ -102,418 +411,224 @@ const NotebookPanel: React.FC<NotebookPanelProps> = ({selectcells, setselectcell
     const confirmed = window.confirm('Are you sure you want to delete this cell?');
     if (!confirmed) return;
 
-    // Find the index of the cell being deleted
-    const deletedIndex = cells.findIndex(cell => cell.id === id);
-    
-    // Update cells
     setCells(cells.filter(cell => cell.id !== id));
     setIsDirty(true);
-    
-    // Update indices of pending changes
-    setProposedChanges(prev => prev.map(change => {
-      if (change.status !== 'pending') return change;
-      
-      // If the change is after the deleted cell, decrease its index
-      if (change.index > deletedIndex) {
-        return { ...change, index: change.index - 1 };
-      }
-      return change;
-    }));
-    
   };
 
-  const handleFileOpen = async () => {
-    try {
-      console.log('Starting file open process...');
-      const handle = await window.showOpenFilePicker({
-        types: [
-          {
-            description: 'Jupyter Notebook',
-            accept: {
-              'application/json': ['.ipynb'],
-            },
-          },
-        ],
-        multiple: false,
-      });
-      
-      const fileHandle = handle[0];
-      const file = await fileHandle.getFile();
-      const text = await file.text();
-      
-      // Keep all original notebook content when opening
-      const notebook = JSON.parse(text) as any;
-      console.log(notebook)
-      if (!notebook.cells) {
-        console.error('Invalid notebook format - no cells array found');
-        throw new Error('Invalid notebook format');
-      }
-
-      // Send the notebook content to the backend with the file path
-      await websocketService.send({
-        type: 'notebook_opened',
-        path: fileHandle.name,
-        content: JSON.stringify(notebook),
-        timestamp: new Date().toISOString()
-      });
-      
-      // Include outputs when extracting cell data
-      const notebookWithIds = notebook.cells.map((cell: any) => {
-        // Ensure source is always an array of strings
-        let source: string[];
-        if (typeof cell.source === 'string') {
-          source = [cell.source];
-        } else if (Array.isArray(cell.source)) {
-          source = cell.source.map((line: any) => 
-            typeof line === 'string' ? line : String(line)
-          );
-        } else {
-          source = [''];
+  const toggleCellSelection = (id: string, index: number) => {
+    setselectcells((prev: ICell[]) => {
+      const newSelection = prev.filter(cell => cell.id !== id);
+      if (newSelection.length === prev.length) {
+        const selectedCell = cells.find(cell => cell.id === id);
+        if (selectedCell) {
+          newSelection.push({ ...selectedCell, index });
         }
-
-        return {
-          id: cell.id || uuidv4(),
-          cell_type: cell.cell_type || 'markdown',
-          source: source,
-          outputs: Array.isArray(cell.outputs) ? cell.outputs : [],
-          execution_count: cell.execution_count,
-          metadata: cell.metadata
-        };
-      });
-      
-      setCells(notebookWithIds);
-      setMetadata(notebook.metadata)
-      setCurrentFile(fileHandle);
-      setIsDirty(false);
-      
-      
-      console.log('File loading complete. Cells state updated:', notebookWithIds);
-    } catch (error) {
-      if ((error as Error).name !== 'AbortError') {
-        console.error('Error reading notebook file:', error);
-        alert('Failed to open notebook. Please make sure it\'s a valid Jupyter notebook file.');
       }
-    }
+      return newSelection;
+    });
   };
 
-  const handleSave = async () => {
-    try {
-      // Create a new notebook object to avoid modifying the original
-      const notebookToSave: INotebook = {
-        cells: cells.map(({ id, cell_type, source, outputs,metadata }) => ({
-          id,
-          cell_type,
-          source,
-          outputs,
-          metadata
-        })),
-        metadata: { metadata}, // Preserve existing metadata,
-        nbformat: 4, // Set nbformat to 4
-        nbformat_minor: 4 // Set nbformat_minor to 4
-      };
+  const handleAcceptChange = async (changeId: string) => {
+    const targetChange = proposedChanges.find(change => change.id === changeId);
+    if (!targetChange) return;
 
-      // Save the notebook content
-      const notebookContent = JSON.stringify(notebookToSave, null, 2);
-      console.log('Saving notebook:', notebookContent);
-      if (currentFile) {
-        const writable = await currentFile.createWritable();
-        await writable.write(notebookContent);
-        await writable.close();
-        console.log('Notebook saved successfully.');
+    setCells(prev => applySingleChange(prev, targetChange));
+    setIsDirty(true);
 
-        // Send simplified version for syncing
-        const simplifiedNotebook = {
-          ...notebookToSave,
-          cells: notebookToSave.cells.map(cell => ({
-            id: cell.id,
-            cell_type: cell.cell_type,
-            source: cell.source
-          }))
-        };
+    setProposedChanges(prev => prev.filter(change => change.id !== changeId));
 
-        await websocketService.send({
-          type: 'notebook_updated',
-          path: currentFile.name,
-          content: JSON.stringify(simplifiedNotebook),
-          timestamp: new Date().toISOString()
-        });
-
-        setIsDirty(false);
-      } else {
-        // Save as new file
-        const handle = await window.showSaveFilePicker({
-          types: [
-            {
-              description: 'Jupyter Notebook',
-              accept: {
-                'application/json': ['.ipynb'],
-              },
-            },
-          ],
-        });
-        const writable = await handle.createWritable();
-        await writable.write(notebookContent);
-        await writable.close();
-        setCurrentFile(handle);
-        
-
-      }
-      setIsDirty(false);
-    } catch (error) {
-      if ((error as Error).name !== 'AbortError') {
-        console.error('Error saving notebook:', error);
-        alert('Failed to save notebook. Please try again.');
-      }
-    }
+    websocketService.send({
+      type: 'change_accepted',
+      changeId,
+      timestamp: new Date().toISOString(),
+    });
   };
 
-  const handleDrop = async (event: React.DragEvent) => {
-    event.preventDefault();
-    event.stopPropagation();
+  const handleRejectChange = (changeId: string) => {
+    setProposedChanges(prev => prev.filter(change => change.id !== changeId));
+    websocketService.send({
+      type: 'change_rejected',
+      changeId,
+      timestamp: new Date().toISOString(),
+    });
+  };
 
-      const items = event.dataTransfer.items;
-      if (items) {
-        const item = items[0];
-        if (item.kind === 'file') {
-          try {
-            const handle = await (item.getAsFileSystemHandle() as Promise<FileSystemFileHandle>);
-            if (!handle.name.endsWith('.ipynb')) {
-              alert('Please drop a valid Jupyter notebook file (.ipynb)');
-              return;
-            }
+  const handleAcceptAll = () => {
+    const pendingChanges = proposedChanges.filter(change => change.status === 'pending');
+    if (pendingChanges.length === 0) return;
+    setCells(prev => pendingChanges.reduce((acc, change) => applySingleChange(acc, change), prev));
+    setIsDirty(true);
+    setProposedChanges([]);
+  };
 
-            const file = await handle.getFile();
-            const text = await file.text();
-            const notebook = JSON.parse(text) as INotebook;
-            
-            if (!notebook.cells) {
-              throw new Error('Invalid notebook format');
-            }
+  const handleRejectAll = () => {
+    const pendingChanges = proposedChanges.filter(change => change.status === 'pending');
+    pendingChanges.forEach(change => handleRejectChange(change.id));
+  };
 
-            const notebookWithIds = notebook.cells.map(cell => ({
-              id: cell.id || uuidv4(),
-              cell_type: cell.cell_type || 'markdown',
-              source: Array.isArray(cell.source) ? cell.source : [cell.source || ''],
-              outputs: cell.outputs || [],
-              execution_count: cell.execution_count,
-              metadata: cell.metadata
-            }));
-
-            setCells(notebookWithIds);
-            setCurrentFile(handle);
-            setIsDirty(false);
-          } catch (error) {
-            console.error('Error reading notebook file:', error);
-            alert('Failed to open notebook. Please make sure it\'s a valid Jupyter notebook file.');
-          }
-        }
-      }
+  const addCell = async (index: number, position: 'above' | 'below') => {
+    const newCell: ICell = {
+      id: uuidv4(),
+      cell_type: 'code',
+      source: [''],
+      outputs: [],
     };
 
-    const handleDragOver = (event: React.DragEvent) => {
-      event.preventDefault();
-      event.stopPropagation();
-    };
+    const newIndex = position === 'above' ? index : index + 1;
+    const updatedCells = [...cells.slice(0, newIndex), newCell, ...cells.slice(newIndex)];
 
-    const toggleCellSelection = (id: string, index: number) => {
-      setselectcells((prev: ICell[]) => {
-        const newSelection = prev.filter(cell => cell.id !== id);
-        if (newSelection.length === prev.length) {
-          const selectedCell = cells.find(cell => cell.id === id);
-          if (selectedCell) {
-            newSelection.push({
-              ...selectedCell,
-              index:index  // Add the index to the selected cell
-            });
-          }
-        }
-        return newSelection;
-      });
-    };
+    setCells(updatedCells);
+    setIsDirty(true);
+  };
 
-    const handleAcceptChange = async (changeId: string) => {
-      // Get all changes up to and including the current change
-      const allChanges = proposedChanges.filter(change => change.status === 'pending');
-      const currentChangeIndex = allChanges.findIndex(change => change.id === changeId);
-      const changesToApply = allChanges.slice(0, currentChangeIndex + 1);
-      
-      // Apply changes in sequence
-      const updatedCells = [...cells];
-      
-      console.log('Current Cells State:', updatedCells);
-      console.log('All Pending Changes:', allChanges);
-      console.log('Changes to Apply:', changesToApply);
+  const getPendingChangeForCell = (cellId: string): ProposedChange | undefined => {
+    return proposedChanges.find(
+      change =>
+        change.status === 'pending' &&
+        (change.type === 'update' || change.type === 'delete' || change.type === 'move') &&
+        (change as UpdateChange | DeleteChange | MoveChange).cell_id === cellId
+    );
+  };
 
-      changesToApply.forEach(change => {
-        const targetIndex = change.index;
-        
-        // Only handle update type
-        if (targetIndex < updatedCells.length) {
-          updatedCells[targetIndex] = {
-            ...updatedCells[targetIndex],
-            source: Array.isArray(change.new_content) 
-              ? change.new_content 
-              : [change.new_content],
-            cell_type: change.cell_type
-          };
-          console.log(`Applied Change at Index ${targetIndex}:`, updatedCells[targetIndex]);
-        }
-      });
-      
-      setCells(updatedCells);
-      setIsDirty(true);
+  const getPendingInserts = (anchorCellId: string, position: 'before' | 'after'): InsertChange[] => {
+    return proposedChanges.filter(
+      change =>
+        change.status === 'pending' &&
+        change.type === 'insert' &&
+        change.anchor_cell_id === anchorCellId &&
+        change.position === position
+    ) as InsertChange[];
+  };
 
-      // Update the status of all applied changes
-      setProposedChanges(prev => 
-        prev.map(change => {
-          if (changesToApply.some(c => c.id === change.id)) {
-            return { ...change, status: 'accepted' };
-          }
-          return change;
-        }).filter(change => change.status === 'pending')
-      );
+  const orphanInserts = proposedChanges.filter(
+    change =>
+      change.status === 'pending' &&
+      change.type === 'insert' &&
+      !cells.some(cell => cell.id === change.anchor_cell_id)
+  ) as InsertChange[];
 
-      // Notify backend
-      websocketService.send({
-        type: 'change_accepted',
-        changeId: changeId,
-        timestamp: new Date().toISOString()
-      });
+  return (
+    <div className="notebook-panel" onDrop={handleDrop} onDragOver={handleDragOver}>
+      {/* Hidden file input — cross browser */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept=".ipynb,application/json"
+        style={{ display: 'none' }}
+        onChange={handleFileInputChange}
+      />
 
-    };
+      <div className="notebook-toolbar">
+        <button className="save-button" onClick={handleSave} disabled={!isDirty}>
+          {isDirty ? 'Save Changes' : 'Saved'}
+        </button>
+        <button onClick={handleFileOpen} className="toolbar-button">
+          Open
+        </button>
+        {currentFileName && <span className="current-file-name">{currentFileName}</span>}
+      </div>
 
-    const handleRejectChange = (changeId: string) => {
-      setProposedChanges(prev => prev.filter(change => change.id !== changeId));
-      
-      // Notify backend
-      websocketService.send({
-        type: 'change_rejected',
-        changeId: changeId,
-        timestamp: new Date().toISOString()
-      });
-    };
+      {proposedChanges.length > 0 && (
+        <ChangesSummary
+          changes={proposedChanges}
+          onAcceptAll={handleAcceptAll}
+          onRejectAll={handleRejectAll}
+        />
+      )}
 
-    const handleAcceptAll = () => {
-      const pendingChanges = proposedChanges.filter(change => change.status === 'pending');
-      pendingChanges.forEach(change => handleAcceptChange(change.id));
-    };
-
-    const handleRejectAll = () => {
-      const pendingChanges = proposedChanges.filter(change => change.status === 'pending');
-      pendingChanges.forEach(change => handleRejectChange(change.id));
-    };
-
-    const addCell = async (index: number, position: 'above' | 'below') => {
-      const newCell: ICell = {
-        id: uuidv4(),
-        cell_type: 'code',
-        source: [''],  // Initialize with an empty string in array
-        outputs: []
-      };
-
-      const newIndex = position === 'above' ? index : index + 1;
-      const updatedCells = [
-        ...cells.slice(0, newIndex),
-        newCell,
-        ...cells.slice(newIndex)
-      ];
-      
-      // Update cells first
-      setCells(updatedCells);
-      setIsDirty(true);
-      console.log(cells);
-      
-      // Ensure setCells is completed before running handleSave
-      await new Promise(resolve => setTimeout(resolve, 0)); // Wait for state update
-      console.log(cells);
-      // Update indices of pending changes
-      setProposedChanges(prev => prev.map(change => {
-        if (change.status !== 'pending') return change;
-        
-        // If the change is at or after the insertion point, increase its index
-        if (change.index >= newIndex) {
-          return { ...change, index: change.index + 1 };
-        }
-        return change;
-      }));
-
-    };
-
-    return (
-      <div 
-        className="notebook-panel"
-        onDrop={handleDrop}
-        onDragOver={handleDragOver}
-      >
-        <div className="notebook-toolbar">
-          <button 
-            className="save-button"
-            onClick={handleSave} 
-            disabled={!isDirty}
-          >
-            {isDirty ? "Save Changes" : "Saved"}
-          </button>
-          <button onClick={handleFileOpen} className="toolbar-button">
-            Open
-          </button>
-        </div>
-
-        {proposedChanges.length > 0 && (
-          <ChangesSummary
-            changes={proposedChanges}
-            onAcceptAll={handleAcceptAll}
-            onRejectAll={handleRejectAll}
+      <div className="notebook-content">
+        {orphanInserts.map((change) => (
+          <DiffCell
+            key={change.id}
+            change={change}
+            index={change.index ?? 0}
+            oldCell={undefined}
+            newCell={normalizeNotebookCell(change.new_cell || {
+              id: change.cell_id,
+              cell_type: change.cell_type || 'code',
+              source: normalizeSource(change.new_content),
+            })}
+            onAccept={() => handleAcceptChange(change.id)}
+            onReject={() => handleRejectChange(change.id)}
           />
-        )}
+        ))}
+        {cells.map((cell, index) => {
+          const beforeInserts = getPendingInserts(cell.id, 'before');
+          const afterInserts = getPendingInserts(cell.id, 'after');
+          const pendingChange = getPendingChangeForCell(cell.id);
 
-        <div className="notebook-content">
-          {cells.map((cell, index) => {
-            const pendingChange = proposedChanges.find(
-              change => change.index === index && 
-                       change.status === 'pending' && 
-                       change.type === 'update'
-            );
+          return (
+            <React.Fragment key={cell.id}>
+              {beforeInserts.map((change) => (
+                <DiffCell
+                  key={change.id}
+                  change={change}
+                  index={index}
+                  oldCell={undefined}
+                  newCell={normalizeNotebookCell(change.new_cell || {
+                    id: change.cell_id,
+                    cell_type: change.cell_type || 'code',
+                    source: normalizeSource(change.new_content),
+                  })}
+                  onAccept={() => handleAcceptChange(change.id)}
+                  onReject={() => handleRejectChange(change.id)}
+                />
+              ))}
 
-            if (pendingChange) {
-              return (
+              {pendingChange ? (
                 <DiffCell
                   key={pendingChange.id}
+                  change={pendingChange}
                   oldCell={cell}
-                  newCell={{
-                    id: uuidv4(),
-                    cell_type: pendingChange.cell_type,
-                    source: Array.isArray(pendingChange.new_content) 
-                      ? pendingChange.new_content 
-                      : [pendingChange.new_content]
-                  }}
+                  newCell={
+                    pendingChange.type === 'update'
+                      ? {
+                          ...cell,
+                          cell_type: pendingChange.cell_type || cell.cell_type,
+                          source: normalizeSource(pendingChange.new_content),
+                        }
+                      : undefined
+                  }
                   index={index}
-                  changeType="update"
                   onAccept={() => handleAcceptChange(pendingChange.id)}
                   onReject={() => handleRejectChange(pendingChange.id)}
                 />
-              );
-            }
+              ) : (
+                <Cell
+                  cell={cell}
+                  index={index}
+                  onChange={source => handleCellChange(cell.id, source)}
+                  onTypeChange={type => handleCellTypeChange(cell.id, type)}
+                  onDelete={() => deleteCell(cell.id)}
+                  isSelected={selectcells.map(sc => sc.id).includes(cell.id)}
+                  onSelect={() => toggleCellSelection(cell.id, index)}
+                  onAddAbove={() => addCell(index, 'above')}
+                  onAddBelow={() => addCell(index, 'below')}
+                />
+              )}
 
-            return (
-              <Cell
-                key={cell.id}
-                cell={cell}
-                index={index}
-                onChange={(source) => handleCellChange(cell.id, source)}
-                onTypeChange={(type) => handleCellTypeChange(cell.id, type)}
-                onDelete={() => deleteCell(cell.id)}
-                isSelected={selectcells.map(sc => sc.id).includes(cell.id)}
-                onSelect={() => toggleCellSelection(cell.id, index)}
-                onAddAbove={() => addCell(index, 'above')}
-                onAddBelow={() => addCell(index, 'below')}
-              />
-            );
-          })}
-        </div>
+              {afterInserts.map((change) => (
+                <DiffCell
+                  key={change.id}
+                  change={change}
+                  index={index}
+                  oldCell={undefined}
+                  newCell={normalizeNotebookCell(change.new_cell || {
+                    id: change.cell_id,
+                    cell_type: change.cell_type || 'code',
+                    source: normalizeSource(change.new_content),
+                  })}
+                  onAccept={() => handleAcceptChange(change.id)}
+                  onReject={() => handleRejectChange(change.id)}
+                />
+              ))}
+            </React.Fragment>
+          );
+        })}
       </div>
-    );
-  }
+    </div>
+  );
+};
 
 NotebookPanel.displayName = 'NotebookPanel';
-
-export default NotebookPanel; 
+export default NotebookPanel;

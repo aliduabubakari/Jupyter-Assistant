@@ -151,7 +151,7 @@ def get_search_engine() -> NotebookSearchEngine:
         _search_engine = NotebookSearchEngine(manager)
     return _search_engine
 
-async def format_search_results(results: List[SearchResult]) -> str:
+def format_search_results(results: List[SearchResult]) -> str:
     """Format search results into a readable string."""
     if not results:
         return "No matching cells found."
